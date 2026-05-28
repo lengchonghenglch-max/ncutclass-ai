@@ -2045,6 +2045,22 @@ def main() -> None:
     (output_dir / "metadata.json").write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    # Preserve existing cloud ASR transcript if platform transcript is empty
+    if not transcript_segments:
+        t_json = output_dir / "transcript.json"
+        t_txt = output_dir / "transcript.txt"
+        if t_json.exists() and t_txt.exists():
+            try:
+                existing = json.loads(t_json.read_text(encoding="utf-8"))
+                if isinstance(existing, list) and len(existing) > 0:
+                    print(f"[NOTE] Preserving existing cloud ASR transcript ({len(existing)} segments).")
+                    transcript_segments = existing
+                    transcript_text = t_txt.read_text(encoding="utf-8")
+                    metadata["has_transcript"] = True
+                    metadata["transcript_segment_count"] = len(transcript_segments)
+                    metadata["transcript_source"] = "cloud-asr"
+            except Exception as e:
+                print(f"[WARN] Could not load existing transcript: {e}")
     (output_dir / "transcript.json").write_text(
         json.dumps(transcript_segments, ensure_ascii=False, indent=2), encoding="utf-8"
     )

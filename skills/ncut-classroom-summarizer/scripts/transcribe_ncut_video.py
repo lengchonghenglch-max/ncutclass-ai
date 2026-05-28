@@ -29,6 +29,13 @@ from typing import Any
 
 import requests
 
+# Load .env if available (python-dotenv optional)
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 # --------------- Config ---------------
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -175,11 +182,18 @@ class BaiduASRBackend:
 
 # --------------- Aliyun ASR ---------------
 
-ALIYUN_ASR_URL = "https://nls-slp.cn-shanghai.aliyuncs.com/"
+ALIYUN_META_ENDPOINT = "https://nls-meta.cn-shanghai.aliyuncs.com/"
+ALIYUN_GATEWAY_URL = "https://nls-gateway.cn-shanghai.aliyuncs.com/stream/v1/asr"
+ALIYUN_TOKEN_VERSION = "2019-02-28"
+ALIYUN_FILETRANS_ENDPOINT = "https://filetrans.cn-shanghai.aliyuncs.com/"
+ALIYUN_FILETRANS_VERSION = "2019-08-23"
 
 
 class AliyunASRBackend:
     """Aliyun (Alibaba Cloud) recording file recognition backend.
+
+    Uses CreateToken POP API for auth, then submits binary audio to
+    nls-gateway for real-time streaming recognition.
 
     Setup:
       1. Activate Intelligent Speech Interaction service
@@ -190,132 +204,310 @@ class AliyunASRBackend:
     """
 
     def __init__(self, access_key_id: str = "", access_key_secret: str = "",
-                 app_key: str = ""):
+                 app_key: str = "", oss_bucket: str = "", oss_endpoint: str = ""):
         self.ak_id = access_key_id or os.environ.get("ALIYUN_ACCESS_KEY_ID", "")
         self.ak_secret = access_key_secret or os.environ.get("ALIYUN_ACCESS_KEY_SECRET", "")
         self.app_key = app_key or os.environ.get("ALIYUN_NLS_APP_KEY", "")
+        self.oss_bucket = oss_bucket or os.environ.get("ALIYUN_OSS_BUCKET", "")
+        self.oss_endpoint = oss_endpoint or os.environ.get(
+            "ALIYUN_OSS_ENDPOINT", "oss-cn-shanghai.aliyuncs.com"
+        )
         if not self.ak_id or not self.ak_secret or not self.app_key:
             raise SystemExit(
                 "Aliyun ASR requires ALIYUN_ACCESS_KEY_ID, ALIYUN_ACCESS_KEY_SECRET, "
                 "and ALIYUN_NLS_APP_KEY environment variables.\n"
                 "Get them at: https://nls-portal.console.aliyun.com/"
             )
+        self._token: str = ""
+        self._token_expiry: float = 0
 
-    def _generate_token(self) -> str:
-        """Generate a NLS token using HMAC-SHA1 signing per Aliyun docs."""
+    @staticmethod
+    def _percent_encode(s: str) -> str:
+        import urllib.parse
+        return urllib.parse.quote(str(s), safe="")
+
+    def _pop_sign(self, method: str, params: dict[str, str]) -> str:
+        """Generate POP HMAC-SHA1 signature for Aliyun POP API."""
         import base64
         import hashlib
         import hmac
-        expiration = int(time.time()) + 3600
-        # Step 1: build the payload to sign
-        payload = json.dumps({
-            "accessKeyId": self.ak_id,
-            "expiration": expiration,
-        }, sort_keys=True)
-        # Step 2: HMAC-SHA1 sign with AccessKeySecret
-        signature = hmac.new(
-            self.ak_secret.encode("utf-8"),
-            payload.encode("utf-8"),
-            hashlib.sha1,
-        ).digest()
-        signature_b64 = base64.b64encode(signature).decode("utf-8")
-        # Step 3: assemble full token and base64-encode
-        token_data = json.dumps({
-            "accessKeyId": self.ak_id,
-            "expiration": expiration,
-            "signature": signature_b64,
-        }, sort_keys=True)
-        return base64.b64encode(token_data.encode("utf-8")).decode("utf-8")
 
-    def transcribe(self, audio_path: str) -> dict[str, Any]:
-        """Submit audio file via RESTful API, poll until complete."""
-        token = self._generate_token()
-        file_size = os.path.getsize(audio_path)
+        sorted_keys = sorted(params.keys())
+        canonicalized = "&".join(
+            f"{self._percent_encode(k)}={self._percent_encode(params[k])}"
+            for k in sorted_keys
+        )
+        string_to_sign = (
+            f"{method}&{self._percent_encode('/')}&"
+            f"{self._percent_encode(canonicalized)}"
+        )
+        key = (self.ak_secret + "&").encode("utf-8")
+        sig = hmac.new(key, string_to_sign.encode("utf-8"), hashlib.sha1).digest()
+        return base64.b64encode(sig).decode("utf-8")
 
-        # Parse format from extension
-        ext = os.path.splitext(audio_path)[1].lower().lstrip(".")
-        format_map = {"mp3": "mp3", "m4a": "m4a", "wav": "wav", "pcm": "pcm"}
-        fmt = format_map.get(ext, "mp3")
+    def _create_token(self) -> str:
+        """Obtain NLS token via CreateToken POP API."""
+        import random
 
-        # Step 1: Submit task via HTTP POST with binary audio
-        print(f"[ALIYUN] Submitting {file_size / (1024 * 1024):.1f} MB audio ({fmt})...")
-        with open(audio_path, "rb") as f:
-            audio_data = f.read()
+        if self._token and time.time() + 300 < self._token_expiry:
+            return self._token
+
+        timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        params: dict[str, str] = {
+            "AccessKeyId": self.ak_id,
+            "Action": "CreateToken",
+            "Format": "JSON",
+            "RegionId": "cn-shanghai",
+            "SignatureMethod": "HMAC-SHA1",
+            "SignatureNonce": str(int(time.time() * 1000))
+            + str(random.randint(1000, 9999)),
+            "SignatureVersion": "1.0",
+            "Timestamp": timestamp,
+            "Version": ALIYUN_TOKEN_VERSION,
+        }
+        params["Signature"] = self._pop_sign("GET", params)
+
+        resp = requests.get(ALIYUN_META_ENDPOINT, params=params, timeout=15)
+        if resp.status_code != 200:
+            raise RuntimeError(f"CreateToken HTTP {resp.status_code}: {resp.text[:500]}")
+
+        data = resp.json()
+        token_info = data.get("Token", {})
+        self._token = token_info.get("Id", "")
+        self._token_expiry = float(token_info.get("ExpireTime", 0))
+        if not self._token:
+            raise RuntimeError(f"CreateToken returned no token: {data}")
+        return self._token
+
+    def transcribe(self, audio_path: str, file_link: str = "") -> dict[str, Any]:
+        """Transcribe audio via nls-gateway HTTP POST (up to ~2 min).
+        For longer files, use transcribe_websocket().
+        """
+        token = self._create_token()
+
+        # Convert to PCM 16kHz mono if needed
+        pcm_data = self._prepare_pcm(audio_path)
+        file_size = len(pcm_data)
+        duration = file_size / 32000  # 16kHz * 2 bytes/sample = 32000 bytes/sec
+        print(f"[ALIYUN] Submitting {file_size / (1024 * 1024):.1f} MB PCM ({duration:.0f}s)...")
+
+        if duration > 120:
+            print("[ALIYUN] Audio > 2 minutes, switching to WebSocket mode...")
+            return self._transcribe_websocket(pcm_data, token)
 
         resp = requests.post(
-            ALIYUN_ASR_URL,
+            ALIYUN_GATEWAY_URL,
             params={
-                "appkey": self.app_key, "token": token,
-                "Format": "JSON", "Version": "2018-08-19",
+                "appkey": self.app_key,
+                "token": token,
+                "format": "pcm",
+                "sample_rate": "16000",
+                "enable_punctuation_prediction": "true",
+                "enable_inverse_text_normalization": "true",
             },
-            headers={
-                "X-NLS-Token": token,
-                "Content-Type": "application/octet-stream",
-            },
-            data=audio_data,
-            timeout=120,
+            headers={"Content-Type": "application/octet-stream"},
+            data=pcm_data,
+            timeout=300,
         )
 
         if resp.status_code != 200:
-            raise RuntimeError(f"Aliyun submit failed HTTP {resp.status_code}: {resp.text[:500]}")
+            raise RuntimeError(
+                f"Aliyun ASR HTTP {resp.status_code}: {resp.text[:500]}"
+            )
 
         result = resp.json()
-        if result.get("status") != 200 or result.get("statusText") != "SUCCESS":
-            raise RuntimeError(f"Aliyun submit failed: {json.dumps(result, ensure_ascii=False)}")
-
-        task_id = result.get("id", "")
-        if not task_id:
-            raise RuntimeError(f"No task_id in response: {result}")
-
-        print(f"[ALIYUN] Task submitted: {task_id} | waiting for completion...")
-
-        # Step 2: Poll for result
-        max_wait = 600
-        poll_interval = 5
-        waited = 0
-        while waited < max_wait:
-            time.sleep(poll_interval)
-            waited += poll_interval
-
-            resp = requests.get(
-                f"{ALIYUN_ASR_URL}{task_id}",
-                params={
-                    "appkey": self.app_key, "token": token,
-                    "Format": "JSON", "Version": "2018-08-19",
-                },
-                timeout=30,
+        if result.get("status") != 20000000:
+            raise RuntimeError(
+                f"Aliyun ASR failed: {json.dumps(result, ensure_ascii=False)}"
             )
-            if resp.status_code != 200:
-                print(f"[ALIYUN] Query HTTP {resp.status_code}: {resp.text[:200]}")
-                continue
 
-            query_result = resp.json()
-            status = query_result.get("status", "")
-            if status == "SUCCEEDED":
-                print(f"[ALIYUN] Transcription complete!")
-                return query_result
-            elif status == "FAILED":
-                raise RuntimeError(f"Aliyun task failed: {query_result}")
-            print(f"[ALIYUN] Status: {status} ({waited}s elapsed)")
+        print(f"[ALIYUN] Transcription complete!")
+        return result
 
-        raise TimeoutError(f"Aliyun task {task_id} timed out after {max_wait}s")
+    def _transcribe_websocket(self, pcm_data: bytes, token: str) -> dict[str, Any]:
+        """Transcribe via nls-gateway WebSocket for long audio (up to 2h)."""
+        import threading
+        import uuid
+
+        try:
+            import websocket
+        except ImportError:
+            raise SystemExit(
+                "websocket-client is required for long audio transcription.\n"
+                "Install: pip install websocket-client"
+            )
+
+        result_holder: dict[str, Any] = {"result": "", "sentences": []}
+        ws_done = threading.Event()
+
+        ws_url = (
+            f"wss://nls-gateway.cn-shanghai.aliyuncs.com/ws/v1?"
+            f"appkey={self.app_key}&token={token}"
+        )
+
+        task_id = uuid.uuid4().hex
+        started = threading.Event()
+
+        def make_header(name: str) -> dict:
+            return {
+                "message_id": uuid.uuid4().hex,
+                "task_id": task_id,
+                "namespace": "SpeechTranscriber",
+                "name": name,
+                "appkey": self.app_key,
+            }
+
+        def on_message(ws, message):
+            msg = json.loads(message)
+            header_name = msg.get("header", {}).get("name", "")
+            print(f"[ALIYUN WS] Received: {header_name}")
+            if header_name == "SentenceEnd":
+                payload = msg.get("payload", {})
+                result_holder["sentences"].append({
+                    "text": payload.get("result", ""),
+                    "begin_time": payload.get("begin_time", 0),
+                    "end_time": payload.get("end_time", 0),
+                })
+                result_holder["result"] += payload.get("result", "")
+            elif header_name == "TranscriptionStarted":
+                started.set()
+            elif header_name == "TranscriptionCompleted":
+                ws_done.set()
+            elif header_name == "TranscriptionResultChanged":
+                pass  # intermediate result, ignored
+
+        def on_error(ws, error):
+            print(f"[ALIYUN WS] Error: {error}")
+
+        def on_close(ws, close_status_code, close_msg):
+            print(f"[ALIYUN WS] Close: code={close_status_code}, msg={close_msg}")
+            ws_done.set()
+
+        def on_open(ws):
+            print(f"[ALIYUN WS] Connected, sending StartTranscription...")
+            start_cmd = json.dumps({
+                "header": make_header("StartTranscription"),
+                "payload": {
+                    "format": "pcm",
+                    "sample_rate": 16000,
+                    "enable_intermediate_result": False,
+                    "enable_punctuation_prediction": True,
+                    "enable_inverse_text_normalization": True,
+                    "max_sentence_silence": 800,
+                },
+            })
+            ws.send(start_cmd)
+            # Send audio in a separate thread so we don't block the WS event loop
+            def send_audio():
+                if not started.wait(timeout=30):
+                    print("[ALIYUN WS] Timeout waiting for TranscriptionStarted")
+                    ws_done.set()
+                    return
+                chunk_size = 32000
+                offset = 0
+                while offset < len(pcm_data) and not ws_done.is_set():
+                    chunk = pcm_data[offset : offset + chunk_size]
+                    ws.send(chunk, opcode=0x2)
+                    offset += chunk_size
+                    time.sleep(0.02)
+                stop_cmd = json.dumps({
+                    "header": make_header("StopTranscription"),
+                })
+                ws.send(stop_cmd)
+            threading.Thread(target=send_audio, daemon=True).start()
+
+        print(f"[ALIYUN WS] Connecting to nls-gateway WebSocket...")
+        ws = websocket.WebSocketApp(
+            ws_url,
+            on_message=on_message,
+            on_error=on_error,
+            on_close=on_close,
+            on_open=on_open,
+        )
+
+        thread = threading.Thread(target=ws.run_forever, daemon=True)
+        thread.start()
+
+        # Wait for completion (timeout = audio duration + 60s)
+        timeout = max(120, len(pcm_data) / 32000 + 60)
+        if not ws_done.wait(timeout=timeout):
+            ws.close()
+            raise TimeoutError(f"WebSocket transcription timed out after {timeout:.0f}s")
+
+        print(f"[ALIYUN WS] Transcription complete! {len(result_holder['sentences'])} sentences")
+        return result_holder
+
+    @staticmethod
+    def _prepare_pcm(audio_path: str) -> bytes:
+        """Convert input audio to 16kHz mono PCM if not already."""
+        import tempfile
+        ext = os.path.splitext(audio_path)[1].lower()
+        if ext == ".pcm":
+            with open(audio_path, "rb") as f:
+                return f.read()
+        # Convert via ffmpeg
+        with tempfile.NamedTemporaryFile(suffix=".pcm", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", audio_path,
+                    "-vn", "-f", "s16le", "-ar", "16000", "-ac", "1",
+                    tmp_path,
+                ],
+                check=True, capture_output=True, text=True, timeout=600,
+            )
+            with open(tmp_path, "rb") as f:
+                return f.read()
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     def result_to_transcript(self, result: dict[str, Any]) -> list[dict[str, Any]]:
         """Convert Aliyun ASR result to standard transcript format."""
         segments: list[dict[str, Any]] = []
-        sentences = result.get("result", {}).get("sentences", [])
-        if not sentences:
-            sentences = result.get("result", [])
-        for item in sentences:
-            if not isinstance(item, dict):
-                continue
-            text = item.get("text", "")
-            begin_ms = item.get("begin_time", 0)
-            end_ms = item.get("end_time", 0)
+
+        # Handle WebSocket result (sentences list with timestamps)
+        sentences = result.get("sentences", [])
+        if sentences:
+            for item in sentences:
+                if not isinstance(item, dict):
+                    continue
+                text = item.get("text", item.get("Text", ""))
+                begin_ms = item.get("begin_time", item.get("BeginTime", 0))
+                end_ms = item.get("end_time", item.get("EndTime", 0))
+                segments.append({
+                    "begin_sec": float(begin_ms) / 1000.0 if begin_ms else 0,
+                    "end_sec": float(end_ms) / 1000.0 if end_ms else 0,
+                    "text": str(text),
+                })
+            return segments
+
+        # Handle HTTP REST result (flat text string, no per-sentence timestamps)
+        raw_text = result.get("result", "")
+        if not raw_text:
+            return segments
+
+        # Split into sentences on Chinese/English punctuation
+        sentences_raw = re.split(r"(?<=[。！？.!?，,；;：:、\n])", str(raw_text))
+        sentences_raw = [s.strip() for s in sentences_raw if s.strip()]
+
+        if not sentences_raw:
+            # No punctuation found — return as single segment
             segments.append({
-                "begin_sec": float(begin_ms) / 1000.0 if begin_ms else 0,
-                "end_sec": float(end_ms) / 1000.0 if end_ms else 0,
-                "text": str(text),
+                "begin_sec": 0,
+                "end_sec": 0,
+                "text": str(raw_text).strip(),
+            })
+            return segments
+
+        for text in sentences_raw:
+            segments.append({
+                "begin_sec": 0,
+                "end_sec": 0,
+                "text": text,
             })
         return segments
 
@@ -327,10 +519,19 @@ def extract_audio_from_video(video_url: str, output_path: Path, duration_limit: 
 
     Downloads only the audio stream (not the full video), saving bandwidth and disk space.
     Output format: m4a (AAC in MP4 container), 16kHz mono — compatible with most ASR APIs.
+    Skips extraction if output file already exists and is valid.
     """
+    if output_path.exists() and output_path.stat().st_size > 1024:
+        size_mb = output_path.stat().st_size / (1024 * 1024)
+        print(f"[AUDIO] Using existing audio file: {size_mb:.1f} MB")
+        return True
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         "ffmpeg", "-y",
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_delay_max", "10",
         "-i", video_url,
         "-vn",  # no video
         "-acodec", "aac",
@@ -363,7 +564,7 @@ def extract_audio_from_video(video_url: str, output_path: Path, duration_limit: 
 # --------------- Video URL Discovery ---------------
 
 def discover_video_url(
-    session: NcutSession,
+    session: NcutSession | None = None,
     video_id: str = "",
     new_id: str = "",
     schedule_id: str = "",
@@ -394,7 +595,12 @@ def discover_video_url(
                     print(f"[URL] Using stream URL from metadata discovery trace.")
                     return url
 
-    # Strategy 2: API-based multi-strategy discovery
+    # Strategy 2: API-based multi-strategy discovery (requires session)
+    if session is None:
+        raise SystemExit(
+            "Cannot discover video stream URL (no session and no playback_urls in metadata).\n"
+            "Run with --browser-runtime-auth to authenticate."
+        )
     print("[URL] Running multi-strategy stream URL discovery...")
     discovery = discover_video_stream_urls(
         session, video_id=video_id, new_id=new_id,
@@ -473,8 +679,8 @@ def main():
     )
     parser.add_argument("--output-dir", default="transcript_out", help="Output directory")
     parser.add_argument(
-        "--provider", default="baidu", choices=["baidu", "aliyun"],
-        help="ASR provider (default: baidu)"
+        "--provider", default="aliyun", choices=["baidu", "aliyun"],
+        help="ASR provider (default: aliyun)"
     )
     parser.add_argument(
         "--browser-runtime-auth", action="store_true",
@@ -488,31 +694,47 @@ def main():
         "--audio-duration-limit", type=int, default=0,
         help="Limit audio extraction to N seconds (for testing)"
     )
+    parser.add_argument(
+        "--file-link", default="",
+        help="Pre-uploaded audio file URL (bypasses OSS upload for Aliyun)"
+    )
+    parser.add_argument(
+        "--oss-bucket", default="",
+        help="Aliyun OSS bucket name for auto-upload (env: ALIYUN_OSS_BUCKET)"
+    )
+    parser.add_argument(
+        "--oss-endpoint", default="oss-cn-shanghai.aliyuncs.com",
+        help="Aliyun OSS endpoint (default: oss-cn-shanghai.aliyuncs.com)"
+    )
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # ── Build session once (reused for all API calls) ──
-    session = build_session(allow_runtime_auth=args.browser_runtime_auth)
-
     # ── Load or discover video metadata ──
     source = args.source.strip()
 
     if source.endswith(".json") and Path(source).exists():
-        # Load from existing metadata.json
         meta = json.loads(Path(source).read_text(encoding="utf-8"))
         video_id = str(meta.get("video_id", ""))
         video_guid = str(meta.get("new_id", ""))
         schedule_id = str(meta.get("schedule_id", ""))
         start_date = str(meta.get("start_date", ""))
-        # Infer start_date from sub_title if not present directly
         if not start_date and meta.get("sub_title"):
             m = re.search(r"(\d{4}-\d{2}-\d{2})", str(meta["sub_title"]))
             if m:
                 start_date = m.group(1)
         duration = meta.get("duration", 0)
+        # Skip NCUT session if we already have playback URLs in metadata
+        playback_urls = meta.get("playback_urls", {})
+        if playback_urls and isinstance(playback_urls, dict) and (playback_urls.get("teacher") or playback_urls.get("ppt")):
+            session = None
+            print("[INFO] Using cached playback URLs from metadata, NCUT session not required.")
+        else:
+            session = build_session(allow_runtime_auth=args.browser_runtime_auth)
     else:
+        # ── Build session once (reused for all API calls) ──
+        session = build_session(allow_runtime_auth=args.browser_runtime_auth)
         # Parse from URL/videoID
         ids = parse_ncut_url(source)
         video_id = ids.get("video_id", source)
@@ -579,12 +801,18 @@ def main():
     if args.provider == "baidu":
         backend = BaiduASRBackend()
     elif args.provider == "aliyun":
-        backend = AliyunASRBackend()
+        backend = AliyunASRBackend(
+            oss_bucket=args.oss_bucket,
+            oss_endpoint=args.oss_endpoint,
+        )
     else:
         raise SystemExit(f"Unknown provider: {args.provider}")
 
     print(f"[ASR] Sending audio to {args.provider.upper()} for transcription...")
-    asr_result = backend.transcribe(str(audio_path))
+    if args.provider == "aliyun":
+        asr_result = backend.transcribe(str(audio_path), file_link=args.file_link)
+    else:
+        asr_result = backend.transcribe(str(audio_path))
     segments = backend.result_to_transcript(asr_result)
 
     # ── Save transcript ──
