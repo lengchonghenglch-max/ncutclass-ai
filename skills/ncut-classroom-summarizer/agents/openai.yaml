@@ -1,7 +1,0 @@
-interface:
-  display_name: "NCUT Classroom Summarizer"
-  short_description: "提取北方工业大学智慧课堂视频回放并整理课程转写"
-  default_prompt: "Use $ncut-classroom-summarizer to extract NCUT smartclass replay artifacts and build a standalone course note."
-
-policy:
-  allow_implicit_invocation: true
