@@ -13,6 +13,9 @@ build/
 test_out/
 transcript_out/
 ncut_output/
+out/
+run_*/
+*.log
 
 # ── Audio / Video files ──
 *.m4a
